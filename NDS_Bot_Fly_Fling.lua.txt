@@ -1,0 +1,1154 @@
+-- // Services
+local Players = game:GetService("Players")
+local PathfindingService = game:GetService("PathfindingService")
+local TextChatService = game:GetService("TextChatService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+local env = (getgenv and getgenv()) or _G
+
+if type(env.NDSBotCleanup) == "function" then
+	pcall(env.NDSBotCleanup)
+end
+
+-- // Settings
+local Settings = {
+	Enabled = true,
+	ChatControlEnabled = true,
+	ChatReplyEnabled = true, -- Sends chat confirmation when a command is used
+	ChatAllowAnyone = true,
+	ChatPrefix = "!",
+	HazardAvoidRadius = 38,
+	PanicRadius = 20,
+	WanderRadius = 85,
+	WallCheckDist = 5.0,
+	AutoJumpObstacles = true,
+	FlySpeed = 48,
+	FlyArriveDist = 5.5,
+	FlyMaxSeconds = 12,
+	CanFlingPlayer = true,
+	FlingPower = 950,
+	FlingDuration = 0.35,
+	ShowHazardZones = false,
+	BaseWalkSpeed = 16,
+	FleeWalkSpeed = 24,
+}
+
+local running = true
+local connections = {}
+local debugBoxes = {} -- [Instance] = Part
+local currentWaypoints = {}
+local waypointIndex = 1
+local forceRepath = true
+local lastReplyAt = 0
+
+-- Flight state
+local isFlyingToCaller = false
+local flyTargetPlayer = nil
+local flyTargetPos = nil
+local flyStartedAt = 0
+local flyBodyVel = nil
+local flyBodyGyro = nil
+
+-- Fling state
+local isFlinging = false
+local flingEndsAt = 0
+local flingTargetPlayer = nil
+
+local function trackConn(conn)
+	if conn then
+		table.insert(connections, conn)
+	end
+	return conn
+end
+
+local HazardFolder = workspace:FindFirstChild("_NDSHazards")
+if HazardFolder then HazardFolder:Destroy() end
+HazardFolder = Instance.new("Folder")
+HazardFolder.Name = "_NDSHazards"
+HazardFolder.Parent = workspace
+
+local HazardKeywords = {
+	"lava", "magma", "acid", "toxic", "fire", "flame", "flood", "water", "tsunami",
+	"blizzard", "snow", "hail", "meteor", "asteroid", "tornado", "twister",
+	"volcano", "quake", "earthquake", "debris", "hazard", "danger", "kill", "hurt"
+}
+
+local SafeKeywords = {
+	"spawn", "lobby", "tower", "bunker", "roof", "bridge", "platform", "baseplate", "island"
+}
+
+local function matchesAny(str, list)
+	for _, kw in ipairs(list) do
+		if str:find(kw, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+-- // Chat Reply Helper
+local function sendChatReply(text)
+	if not running or not Settings.ChatReplyEnabled then return end
+	if typeof(text) ~= "string" or text == "" then return end
+
+	local now = os.clock()
+	if now - lastReplyAt < 1.2 then return end
+	lastReplyAt = now
+
+	task.spawn(function()
+		-- Modern TextChatService
+		local textChannels = TextChatService:FindFirstChild("TextChannels")
+		local general = textChannels and (textChannels:FindFirstChild("RBXGeneral") or textChannels:FindFirstChildOfClass("TextChannel"))
+		if general and typeof(general.SendAsync) == "function" then
+			local ok = pcall(function()
+				general:SendAsync(text)
+			end)
+			if ok then return end
+		end
+
+		-- Legacy Chat Fallback
+		local chatEvents = ReplicatedStorage:FindFirstChild("DefaultChatSystemChatEvents")
+		local sayMsg = chatEvents and chatEvents:FindFirstChild("SayMessageRequest")
+		if sayMsg and sayMsg:IsA("RemoteEvent") then
+			pcall(function()
+				sayMsg:FireServer(text, "All")
+			end)
+		end
+	end)
+end
+
+-- // 1. Flight & Unfly Helpers
+local function stopFlight(hum, root)
+	isFlyingToCaller = false
+	flyTargetPlayer = nil
+	flyTargetPos = nil
+
+	if flyBodyVel then
+		flyBodyVel:Destroy()
+		flyBodyVel = nil
+	end
+	if flyBodyGyro then
+		flyBodyGyro:Destroy()
+		flyBodyGyro = nil
+	end
+
+	local c = LocalPlayer.Character
+	local h = hum or (c and c:FindFirstChildOfClass("Humanoid"))
+	local r = root or (c and c:FindFirstChild("HumanoidRootPart"))
+
+	if h then
+		h.PlatformStand = false
+		pcall(function()
+			h:ChangeState(Enum.HumanoidStateType.GettingUp)
+		end)
+	end
+	if r then
+		r.AssemblyLinearVelocity = Vector3.zero
+		r.AssemblyAngularVelocity = Vector3.zero
+	end
+end
+
+local function startFlyToPlayer(targetPlr)
+	if not targetPlr or not targetPlr.Character then return false end
+	local tRoot = targetPlr.Character:FindFirstChild("HumanoidRootPart")
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not tRoot or not hum or not root or hum.Health <= 0 then return false end
+
+	stopFlight(hum, root)
+
+	isFlyingToCaller = true
+	flyTargetPlayer = targetPlr
+	flyTargetPos = tRoot.Position
+	flyStartedAt = os.clock()
+	currentWaypoints = {}
+
+	hum.PlatformStand = true
+	pcall(function()
+		hum:ChangeState(Enum.HumanoidStateType.Physics)
+	end)
+
+	local bv = Instance.new("BodyVelocity")
+	bv.Name = "NDSFlyVel"
+	bv.MaxForce = Vector3.new(1e6, 1e6, 1e6)
+	bv.Velocity = Vector3.zero
+	bv.Parent = root
+	flyBodyVel = bv
+
+	local bg = Instance.new("BodyGyro")
+	bg.Name = "NDSFlyGyro"
+	bg.MaxTorque = Vector3.new(1e6, 1e6, 1e6)
+	bg.P = 1e4
+	bg.CFrame = root.CFrame
+	bg.Parent = root
+	flyBodyGyro = bg
+	return true
+end
+
+-- // 2. Reset & Fling Helpers
+local function resetCharacter()
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+
+	stopFlight(hum, root)
+	isFlinging = false
+	flingTargetPlayer = nil
+	currentWaypoints = {}
+
+	if hum then
+		hum.WalkSpeed = Settings.BaseWalkSpeed
+		hum.Health = 0
+		pcall(function()
+			hum:ChangeState(Enum.HumanoidStateType.Dead)
+		end)
+	elseif char then
+		char:BreakJoints()
+	end
+end
+
+local function findTargetPlayer(query, fallbackPlr)
+	if query and query ~= "" then
+		local q = query:lower()
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer then
+				if plr.Name:lower():find(q, 1, true) or plr.DisplayName:lower():find(q, 1, true) then
+					return plr
+				end
+			end
+		end
+	end
+
+	if fallbackPlr and fallbackPlr ~= LocalPlayer then
+		return fallbackPlr
+	end
+
+	local char = LocalPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not root then return nil end
+
+	local closest, bestDist = nil, math.huge
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and plr.Character then
+			local tRoot = plr.Character:FindFirstChild("HumanoidRootPart")
+			if tRoot then
+				local d = (tRoot.Position - root.Position).Magnitude
+				if d < bestDist then
+					bestDist = d
+					closest = plr
+				end
+			end
+		end
+	end
+	return closest
+end
+
+local function triggerFling(targetPlr)
+	if not Settings.CanFlingPlayer then return false, nil end
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not hum or not root or hum.Health <= 0 then return false, nil end
+
+	local target = findTargetPlayer(nil, targetPlr)
+	if not target or not target.Character then return false, nil end
+	local tRoot = target.Character:FindFirstChild("HumanoidRootPart")
+	if not tRoot then return false, nil end
+
+	stopFlight(hum, root)
+	flingTargetPlayer = target
+	isFlinging = true
+	flingEndsAt = os.clock() + Settings.FlingDuration
+	return true, target
+end
+
+-- // 3. Natural Disaster Hazard Detection
+local function isHazardPart(inst)
+	if not inst or not inst:IsA("BasePart") then return false end
+	if inst == HazardFolder or inst:IsDescendantOf(HazardFolder) then return false end
+	if LocalPlayer.Character and inst:IsDescendantOf(LocalPlayer.Character) then return false end
+
+	local low = inst.Name:lower()
+	local parentLow = inst.Parent and inst.Parent.Name:lower() or ""
+	if matchesAny(low, SafeKeywords) or matchesAny(parentLow, SafeKeywords) then
+		return false
+	end
+
+	if matchesAny(low, HazardKeywords) or matchesAny(parentLow, HazardKeywords) then
+		return true
+	end
+
+	if inst.Material == Enum.Material.Water or inst.Material == Enum.Material.Neon then
+		if low:find("flood", 1, true) or low:find("lava", 1, true) or low:find("acid", 1, true) then
+			return true
+		end
+	end
+
+	return false
+end
+
+local function syncHazardBox(keyInst, cf, size)
+	if not Settings.ShowHazardZones then
+		if debugBoxes[keyInst] then
+			debugBoxes[keyInst]:Destroy()
+			debugBoxes[keyInst] = nil
+		end
+		return
+	end
+
+	local box = debugBoxes[keyInst]
+	if not box or not box.Parent then
+		box = Instance.new("Part")
+		box.Name = "HazardZone"
+		box.Anchored = true
+		box.CanCollide = false
+		box.CanQuery = false
+		box.CanTouch = false
+		box.Material = Enum.Material.Neon
+		box.Transparency = 0.78
+		box.Color = Color3.fromRGB(255, 110, 35)
+		box.Parent = HazardFolder
+		debugBoxes[keyInst] = box
+	end
+	box.Size = size
+	box.CFrame = cf
+end
+
+local function getHazardList(rootPos)
+	local list = {}
+	local active = {}
+
+	for _, obj in ipairs(workspace:GetDescendants()) do
+		if isHazardPart(obj) then
+			local pos = obj.Position
+			local dist = (pos - rootPos).Magnitude
+			if dist <= Settings.WanderRadius + 50 then
+				table.insert(list, { part = obj, pos = pos, size = obj.Size })
+				active[obj] = true
+				if Settings.ShowHazardZones and dist <= 90 then
+					syncHazardBox(obj, CFrame.new(pos), Vector3.new(math.max(obj.Size.X, 8), math.max(obj.Size.Y, 6), math.max(obj.Size.Z, 8)))
+				end
+			end
+		end
+	end
+
+	for inst, box in pairs(debugBoxes) do
+		if not active[inst] or not Settings.ShowHazardZones then
+			box:Destroy()
+			debugBoxes[inst] = nil
+		end
+	end
+
+	return list
+end
+
+local function getHazardDistance(point, hazardList)
+	local minDist = math.huge
+	for _, h in ipairs(hazardList) do
+		local halfExt = h.size * 0.5
+		local localPt = point - h.pos
+		local clamped = Vector3.new(
+			math.clamp(localPt.X, -halfExt.X, halfExt.X),
+			math.clamp(localPt.Y, -halfExt.Y, halfExt.Y),
+			math.clamp(localPt.Z, -halfExt.Z, halfExt.Z)
+		)
+		local closestWorld = h.pos + clamped
+		local d = (point - closestWorld).Magnitude
+		if d < minDist then
+			minDist = d
+		end
+	end
+	return minDist
+end
+
+local function isPointSafeFromHazards(point, hazardList, customRadius)
+	local rad = customRadius or Settings.HazardAvoidRadius
+	return getHazardDistance(point, hazardList) >= rad
+end
+
+local function isSegmentSafeFromHazards(posA, posB, hazardList)
+	local diff = posB - posA
+	local steps = math.max(2, math.ceil(diff.Magnitude / 3))
+	for i = 1, steps do
+		local sample = posA:Lerp(posB, i / steps)
+		if not isPointSafeFromHazards(sample, hazardList, Settings.HazardAvoidRadius * 0.85) then
+			return false
+		end
+	end
+	return true
+end
+
+-- // 4. Raycast Wall & Line-of-Sight Checks
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function hasClearLineOfSight(char, posA, posB)
+	rayParams.FilterDescendantsInstances = { char, HazardFolder }
+	local dir = (posB - posA) * Vector3.new(1, 0, 1)
+	if dir.Magnitude < 0.5 then return true end
+
+	for _, yOff in ipairs({ 0, 1.8 }) do
+		local hit = workspace:Raycast(posA + Vector3.new(0, yOff, 0), dir, rayParams)
+		if hit and hit.Instance and hit.Instance.CanCollide and hit.Normal.Y < 0.55 then
+			return false
+		end
+	end
+	return true
+end
+
+local function getWallAvoidanceSteer(char, root)
+	rayParams.FilterDescendantsInstances = { char, HazardFolder }
+	local origin = root.Position
+	local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
+	if look.Magnitude < 0.01 then return Vector3.zero, false end
+	look = look.Unit
+
+	local angles = { -55, -28, 0, 28, 55 }
+	local steerSum = Vector3.zero
+	local blockedFront = false
+
+	for _, deg in ipairs(angles) do
+		local rayDir = (CFrame.Angles(0, math.rad(deg), 0) * look) * Settings.WallCheckDist
+		local hit = workspace:Raycast(origin, rayDir, rayParams)
+		if hit and hit.Instance and hit.Instance.CanCollide and hit.Normal.Y < 0.55 then
+			local closeness = 1 - (hit.Distance / Settings.WallCheckDist)
+			local push = hit.Normal * Vector3.new(1, 0, 1)
+			if push.Magnitude > 0.01 then
+				steerSum += push.Unit * (closeness * 14)
+			end
+			if math.abs(deg) <= 28 and hit.Distance < (Settings.WallCheckDist * 0.75) then
+				blockedFront = true
+			end
+		end
+	end
+
+	return steerSum, blockedFront
+end
+
+-- // 5. Safe Destination & Escape Builder
+local function pickBestDestination(char, root, hazardList)
+	rayParams.FilterDescendantsInstances = { char, HazardFolder }
+	local bestPos = nil
+	local bestScore = -math.huge
+
+	for _ = 1, 28 do
+		local angle = math.random() * math.pi * 2
+		local dist = math.random(20, Settings.WanderRadius)
+		local probeTop = root.Position + Vector3.new(math.cos(angle) * dist, 24, math.sin(angle) * dist)
+
+		local ground = workspace:Raycast(probeTop, Vector3.new(0, -65, 0), rayParams)
+		if ground and ground.Instance and ground.Instance.CanCollide and ground.Normal.Y > 0.65 then
+			local candidate = ground.Position + Vector3.new(0, 3, 0)
+			if isPointSafeFromHazards(candidate, hazardList, Settings.HazardAvoidRadius) then
+				local hDist = math.min(getHazardDistance(candidate, hazardList), 250)
+				local losBonus = hasClearLineOfSight(char, root.Position, candidate) and 18 or 0
+				local score = hDist + (dist * 0.2) + losBonus
+				if score > bestScore then
+					bestScore = score
+					bestPos = candidate
+				end
+			end
+		end
+	end
+
+	return bestPos
+end
+
+local function buildSafePath(char, root, hazardList)
+	local goal = pickBestDestination(char, root, hazardList)
+	if not goal then return false end
+
+	local path = PathfindingService:CreatePath({
+		AgentRadius = 3.5,
+		AgentHeight = 5.5,
+		AgentCanJump = Settings.AutoJumpObstacles,
+		AgentCanClimb = false,
+		WaypointSpacing = 3.5,
+	})
+
+	local ok = pcall(function()
+		path:ComputeAsync(root.Position, goal)
+	end)
+
+	if not ok or path.Status ~= Enum.PathStatus.Success then
+		return false
+	end
+
+	local wps = path:GetWaypoints()
+	if #wps < 2 then return false end
+
+	local prevPos = root.Position
+	for i = 2, #wps do
+		local wpPos = wps[i].Position + Vector3.new(0, 2, 0)
+		if not isSegmentSafeFromHazards(prevPos, wpPos, hazardList) then
+			return false
+		end
+		prevPos = wpPos
+	end
+
+	currentWaypoints = wps
+	waypointIndex = 2
+	return true
+end
+
+local function getBestEscapePoint(char, root, hazardList)
+	rayParams.FilterDescendantsInstances = { char, HazardFolder }
+	local bestTarget = nil
+	local bestScore = -math.huge
+
+	for i = 0, 15 do
+		local angle = (i / 16) * math.pi * 2
+		local dir = Vector3.new(math.cos(angle), 0, math.sin(angle))
+		local target = root.Position + dir * 16
+
+		if hasClearLineOfSight(char, root.Position, target) and isSegmentSafeFromHazards(root.Position, target, hazardList) then
+			local hDist = math.min(getHazardDistance(target, hazardList), 250)
+			if hDist > bestScore then
+				bestScore = hDist
+				bestTarget = target
+			end
+		end
+	end
+
+	return bestTarget
+end
+
+-- // 6. Chat Control Handler
+local setAutoWalkState
+
+local function handleChatCommand(senderPlayer, rawMessage)
+	if not running or not Settings.ChatControlEnabled then return end
+	if not Settings.ChatAllowAnyone and senderPlayer ~= LocalPlayer then return end
+	if typeof(rawMessage) ~= "string" then return end
+
+	local prefix = Settings.ChatPrefix
+	if rawMessage:sub(1, #prefix) ~= prefix then return end
+
+	local body = rawMessage:sub(#prefix + 1)
+	local args = {}
+	for token in body:gmatch("%S+") do
+		table.insert(args, token)
+	end
+	if #args == 0 then return end
+
+	local cmd = args[1]:lower()
+	local callerName = senderPlayer and senderPlayer.DisplayName or "Player"
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+
+	if cmd == "walk" or cmd == "on" or cmd == "start" then
+		stopFlight(hum, root)
+		setAutoWalkState(true)
+		forceRepath = true
+		sendChatReply("Auto-walk started (" .. callerName .. ")")
+	elseif cmd == "stop" or cmd == "off" then
+		stopFlight(hum, root)
+		setAutoWalkState(false)
+		sendChatReply("Auto-walk paused (" .. callerName .. ")")
+	elseif cmd == "unfly" or cmd == "land" then
+		stopFlight(hum, root)
+		sendChatReply("Landed (" .. callerName .. ")")
+	elseif cmd == "reset" or cmd == "re" then
+		sendChatReply("Resetting character (" .. callerName .. ")")
+		resetCharacter()
+	elseif cmd == "fling" then
+		if not Settings.CanFlingPlayer then
+			sendChatReply("Fling is disabled in settings")
+			return
+		end
+		local namedTarget = args[2] and findTargetPlayer(args[2], senderPlayer) or findTargetPlayer(nil, senderPlayer)
+		local ok, target = triggerFling(namedTarget)
+		if ok and target then
+			sendChatReply("Flinging " .. target.DisplayName .. "!")
+		end
+	elseif cmd == "jump" then
+		if hum and not isFlyingToCaller then
+			hum.Jump = true
+			sendChatReply("Jumped (" .. callerName .. ")")
+		end
+	elseif cmd == "flee" or cmd == "run" then
+		stopFlight(hum, root)
+		setAutoWalkState(true)
+		forceRepath = true
+		if hum and root then
+			hum.WalkSpeed = Settings.FleeWalkSpeed
+			local esc = getBestEscapePoint(char, root, getHazardList(root.Position))
+			if esc then hum:MoveTo(esc) end
+		end
+		sendChatReply("Running away from hazards (" .. callerName .. ")")
+	elseif cmd == "speed" and args[2] then
+		local num = tonumber(args[2])
+		if num then
+			Settings.BaseWalkSpeed = math.clamp(num, 8, 45)
+			if hum then hum.WalkSpeed = Settings.BaseWalkSpeed end
+			sendChatReply("Walk speed set to " .. tostring(Settings.BaseWalkSpeed))
+		end
+	elseif (cmd == "come" or cmd == "call" or cmd == "flyto") and senderPlayer and senderPlayer.Character then
+		if startFlyToPlayer(senderPlayer) then
+			sendChatReply("Flying to " .. callerName .. "!")
+		end
+	end
+end
+
+trackConn(TextChatService.MessageReceived:Connect(function(textChatMessage)
+	if not running then return end
+	local source = textChatMessage.TextSource
+	local plr = source and Players:GetPlayerByUserId(source.UserId)
+	handleChatCommand(plr, textChatMessage.Text)
+end))
+
+local function hookPlayerLegacyChat(plr)
+	trackConn(plr.Chatted:Connect(function(msg)
+		handleChatCommand(plr, msg)
+	end))
+end
+
+for _, plr in ipairs(Players:GetPlayers()) do
+	hookPlayerLegacyChat(plr)
+end
+trackConn(Players.PlayerAdded:Connect(hookPlayerLegacyChat))
+
+-- // 7. Flight, Fling & Movement Loop
+trackConn(RunService.Heartbeat:Connect(function()
+	if not running then return end
+
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not hum or not root or hum.Health <= 0 then
+		stopFlight(hum, root)
+		isFlinging = false
+		return
+	end
+
+	-- Active Fling execution when CanFlingPlayer is enabled
+	if isFlinging then
+		if not Settings.CanFlingPlayer or os.clock() > flingEndsAt then
+			isFlinging = false
+			flingTargetPlayer = nil
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
+		elseif flingTargetPlayer and flingTargetPlayer.Character then
+			local tRoot = flingTargetPlayer.Character:FindFirstChild("HumanoidRootPart")
+			if tRoot then
+				root.CFrame = tRoot.CFrame
+				local toTarget = (tRoot.Position - root.Position)
+				local dir = toTarget.Magnitude > 0.01 and toTarget.Unit or Vector3.new(0, 1, 0)
+				root.AssemblyLinearVelocity = (dir + Vector3.new(0, 0.45, 0)).Unit * (Settings.FlingPower * 0.25)
+				root.AssemblyAngularVelocity = Vector3.new(0, Settings.FlingPower, 0)
+			end
+		end
+		return
+	end
+
+	-- Flight to caller
+	if isFlyingToCaller then
+		if os.clock() - flyStartedAt > Settings.FlyMaxSeconds then
+			stopFlight(hum, root)
+			return
+		end
+
+		if flyTargetPlayer and flyTargetPlayer.Character then
+			local tRoot = flyTargetPlayer.Character:FindFirstChild("HumanoidRootPart")
+			if tRoot then
+				flyTargetPos = tRoot.Position + Vector3.new(0, 2, 0)
+			end
+		end
+
+		if not flyTargetPos then
+			stopFlight(hum, root)
+			return
+		end
+
+		local delta = flyTargetPos - root.Position
+		local dist = delta.Magnitude
+
+		if dist <= Settings.FlyArriveDist then
+			local arrivedAtName = flyTargetPlayer and flyTargetPlayer.DisplayName or nil
+			stopFlight(hum, root)
+			if arrivedAtName then
+				sendChatReply("Arrived at " .. arrivedAtName .. "!")
+			end
+			return
+		end
+
+		local dir = delta.Unit
+		if flyBodyVel and flyBodyVel.Parent then
+			flyBodyVel.Velocity = dir * Settings.FlySpeed
+		end
+		if flyBodyGyro and flyBodyGyro.Parent then
+			flyBodyGyro.CFrame = CFrame.lookAt(root.Position, root.Position + Vector3.new(dir.X, 0, dir.Z).Unit)
+		end
+	end
+end))
+
+task.spawn(function()
+	local lastRepath = 0
+	local lastPosCheck = os.clock()
+	local lastCheckedPos = Vector3.zero
+
+	while running do
+		task.wait(0.06)
+		if not Settings.Enabled or isFlyingToCaller or isFlinging then continue end
+
+		local char = LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if not hum or not root or hum.Health <= 0 then continue end
+
+		local hazardList = getHazardList(root.Position)
+		local nearestHazardDist = getHazardDistance(root.Position, hazardList)
+
+		if nearestHazardDist < Settings.HazardAvoidRadius then
+			hum.WalkSpeed = Settings.FleeWalkSpeed
+		else
+			hum.WalkSpeed = Settings.BaseWalkSpeed
+		end
+
+		local inPanic = nearestHazardDist < Settings.PanicRadius
+		local pathCompromised = false
+		if #currentWaypoints >= waypointIndex then
+			for i = waypointIndex, math.min(#currentWaypoints, waypointIndex + 4) do
+				local wpPos = currentWaypoints[i].Position + Vector3.new(0, 2, 0)
+				if not isPointSafeFromHazards(wpPos, hazardList, Settings.HazardAvoidRadius * 0.85) then
+					pathCompromised = true
+					break
+				end
+			end
+		end
+
+		local stuck = false
+		if os.clock() - lastPosCheck >= 0.85 then
+			if (root.Position - lastCheckedPos).Magnitude < 1.5 then
+				stuck = true
+			end
+			lastCheckedPos = root.Position
+			lastPosCheck = os.clock()
+		end
+
+		local wallSteer, wallBlocked = getWallAvoidanceSteer(char, root)
+
+		if inPanic then
+			currentWaypoints = {}
+			local escapePos = getBestEscapePoint(char, root, hazardList)
+			if escapePos then
+				hum:MoveTo(escapePos + wallSteer)
+				if Settings.AutoJumpObstacles and wallBlocked then
+					hum.Jump = true
+				end
+				continue
+			end
+		end
+
+		local needPath = forceRepath
+			or (#currentWaypoints == 0)
+			or (waypointIndex > #currentWaypoints)
+			or pathCompromised
+			or stuck
+			or (wallBlocked and os.clock() - lastRepath > 0.5)
+
+		if needPath and (os.clock() - lastRepath >= 0.3) then
+			lastRepath = os.clock()
+			forceRepath = false
+			if not buildSafePath(char, root, hazardList) then
+				local safeStep = getBestEscapePoint(char, root, hazardList)
+				if safeStep then
+					hum:MoveTo(safeStep + wallSteer)
+				end
+				continue
+			end
+		end
+
+		local wp = currentWaypoints[waypointIndex]
+		if wp then
+			local wpTarget = wp.Position + Vector3.new(0, 2, 0)
+			if not hasClearLineOfSight(char, root.Position, wpTarget) and wp.Action ~= Enum.PathWaypointAction.Jump then
+				forceRepath = true
+				continue
+			end
+
+			if wp.Action == Enum.PathWaypointAction.Jump and Settings.AutoJumpObstacles then
+				hum.Jump = true
+			end
+
+			hum:MoveTo(wp.Position + wallSteer)
+
+			local flatDist = ((wp.Position - root.Position) * Vector3.new(1, 0, 1)).Magnitude
+			if flatDist < 3.6 then
+				waypointIndex += 1
+			end
+		end
+	end
+end)
+
+-- // 8. Settings UI
+local function getSafeGuiParent()
+	if typeof(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and hui then return hui end
+	end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local GuiParent = getSafeGuiParent()
+if GuiParent:FindFirstChild("NDSBotUI") then
+	GuiParent.NDSBotUI:Destroy()
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "NDSBotUI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Parent = GuiParent
+
+local FULL_HEIGHT = 482
+local Main = Instance.new("Frame")
+Main.Name = "Main"
+Main.Size = UDim2.new(0, 275, 0, FULL_HEIGHT)
+Main.Position = UDim2.new(0.02, 0, 0.12, 0)
+Main.BackgroundColor3 = Color3.fromRGB(16, 17, 22)
+Main.BorderColor3 = Color3.fromRGB(75, 175, 255)
+Main.BorderSizePixel = 1
+Main.Active = true
+Main.Parent = ScreenGui
+
+local MainCorner = Instance.new("UICorner")
+MainCorner.CornerRadius = UDim.new(0, 8)
+MainCorner.Parent = Main
+
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 32)
+Header.BackgroundColor3 = Color3.fromRGB(24, 27, 36)
+Header.BorderSizePixel = 0
+Header.Parent = Main
+
+local HeaderCorner = Instance.new("UICorner")
+HeaderCorner.CornerRadius = UDim.new(0, 8)
+HeaderCorner.Parent = Header
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -66, 1, 0)
+Title.Position = UDim2.new(0, 10, 0, 0)
+Title.BackgroundTransparency = 1
+Title.Font = Enum.Font.Code
+Title.TextSize = 13
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.TextColor3 = Color3.fromRGB(110, 200, 255)
+Title.Text = "NDS Bot + Fly + Fling"
+Title.Parent = Header
+
+local MinBtn = Instance.new("TextButton")
+MinBtn.Size = UDim2.new(0, 28, 0, 28)
+MinBtn.Position = UDim2.new(1, -58, 0, 2)
+MinBtn.BackgroundTransparency = 1
+MinBtn.Font = Enum.Font.Code
+MinBtn.TextSize = 14
+MinBtn.TextColor3 = Color3.fromRGB(220, 220, 220)
+MinBtn.Text = "_"
+MinBtn.Parent = Header
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 28, 0, 28)
+CloseBtn.Position = UDim2.new(1, -30, 0, 2)
+CloseBtn.BackgroundTransparency = 1
+CloseBtn.Font = Enum.Font.Code
+CloseBtn.TextSize = 14
+CloseBtn.TextColor3 = Color3.fromRGB(255, 85, 85)
+CloseBtn.Text = "X"
+CloseBtn.Parent = Header
+
+do
+	local dragging, dragInput, dragStart, startPos
+	trackConn(Header.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = Main.Position
+			trackConn(input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then dragging = false end
+			end))
+		end
+	end))
+	trackConn(Header.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			dragInput = input
+		end
+	end))
+	trackConn(UserInputService.InputChanged:Connect(function(input)
+		if input == dragInput and dragging then
+			local delta = input.Position - dragStart
+			Main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end))
+end
+
+local Body = Instance.new("Frame")
+Body.Size = UDim2.new(1, -16, 1, -40)
+Body.Position = UDim2.new(0, 8, 0, 36)
+Body.BackgroundTransparency = 1
+Body.Parent = Main
+
+local ListLayout = Instance.new("UIListLayout")
+ListLayout.Padding = UDim.new(0, 5)
+ListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+ListLayout.Parent = Body
+
+local minimized = false
+trackConn(MinBtn.MouseButton1Click:Connect(function()
+	minimized = not minimized
+	Body.Visible = not minimized
+	Main.Size = minimized and UDim2.new(0, 275, 0, 32) or UDim2.new(0, 275, 0, FULL_HEIGHT)
+end))
+
+local function addToggleRow(labelText, defaultVal, onChange)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 25)
+	btn.BackgroundColor3 = Color3.fromRGB(26, 28, 36)
+	btn.BorderColor3 = Color3.fromRGB(50, 55, 70)
+	btn.BorderSizePixel = 1
+	btn.Font = Enum.Font.Code
+	btn.TextSize = 11
+	btn.Parent = Body
+
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 5)
+	c.Parent = btn
+
+	local state = defaultVal
+	local function refresh()
+		btn.Text = labelText .. ": " .. (state and "ON" or "OFF")
+		btn.TextColor3 = state and Color3.fromRGB(100, 235, 145) or Color3.fromRGB(180, 180, 190)
+	end
+	refresh()
+
+	trackConn(btn.MouseButton1Click:Connect(function()
+		state = not state
+		refresh()
+		onChange(state)
+	end))
+
+	return function(newState)
+		state = newState
+		refresh()
+	end
+end
+
+local function addCycleRow(labelText, options, startIdx, onChange)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 25)
+	btn.BackgroundColor3 = Color3.fromRGB(26, 28, 36)
+	btn.BorderColor3 = Color3.fromRGB(50, 55, 70)
+	btn.BorderSizePixel = 1
+	btn.Font = Enum.Font.Code
+	btn.TextSize = 11
+	btn.TextColor3 = Color3.fromRGB(130, 210, 255)
+	btn.Parent = Body
+
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 5)
+	c.Parent = btn
+
+	local idx = startIdx or 1
+	local function refresh()
+		btn.Text = string.format("%s: %s", labelText, tostring(options[idx]))
+	end
+	refresh()
+
+	trackConn(btn.MouseButton1Click:Connect(function()
+		idx = (idx % #options) + 1
+		refresh()
+		onChange(options[idx])
+	end))
+end
+
+local function addStepperRow(labelText, getVal, setVal, step, minVal, maxVal, suffix)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 25)
+	row.BackgroundColor3 = Color3.fromRGB(26, 28, 36)
+	row.BorderColor3 = Color3.fromRGB(50, 55, 70)
+	row.BorderSizePixel = 1
+	row.Parent = Body
+
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 5)
+	c.Parent = row
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, -64, 1, 0)
+	lbl.Position = UDim2.new(0, 8, 0, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Font = Enum.Font.Code
+	lbl.TextSize = 11
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.TextColor3 = Color3.fromRGB(225, 230, 240)
+	lbl.Parent = row
+
+	local minus = Instance.new("TextButton")
+	minus.Size = UDim2.new(0, 26, 0, 19)
+	minus.Position = UDim2.new(1, -56, 0, 3)
+	minus.BackgroundColor3 = Color3.fromRGB(42, 45, 58)
+	minus.Font = Enum.Font.Code
+	minus.TextSize = 13
+	minus.TextColor3 = Color3.fromRGB(255, 120, 120)
+	minus.Text = "-"
+	minus.Parent = row
+
+	local plus = Instance.new("TextButton")
+	plus.Size = UDim2.new(0, 26, 0, 19)
+	plus.Position = UDim2.new(1, -28, 0, 3)
+	plus.BackgroundColor3 = Color3.fromRGB(42, 45, 58)
+	plus.Font = Enum.Font.Code
+	plus.TextSize = 13
+	plus.TextColor3 = Color3.fromRGB(120, 240, 150)
+	plus.Text = "+"
+	plus.Parent = row
+
+	local function refresh()
+		lbl.Text = string.format("%s: %d%s", labelText, getVal(), suffix or "")
+	end
+	refresh()
+
+	trackConn(minus.MouseButton1Click:Connect(function()
+		setVal(math.clamp(getVal() - step, minVal, maxVal))
+		refresh()
+		forceRepath = true
+	end))
+
+	trackConn(plus.MouseButton1Click:Connect(function()
+		setVal(math.clamp(getVal() + step, minVal, maxVal))
+		refresh()
+		forceRepath = true
+	end))
+end
+
+local function addActionRow(labelText, textColor, onClick)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 25)
+	btn.BackgroundColor3 = Color3.fromRGB(32, 35, 46)
+	btn.BorderColor3 = Color3.fromRGB(65, 72, 92)
+	btn.BorderSizePixel = 1
+	btn.Font = Enum.Font.Code
+	btn.TextSize = 11
+	btn.TextColor3 = textColor or Color3.fromRGB(240, 245, 255)
+	btn.Text = labelText
+	btn.Parent = Body
+
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 5)
+	c.Parent = btn
+
+	trackConn(btn.MouseButton1Click:Connect(onClick))
+	return btn
+end
+
+local syncAutoWalkBtn = addToggleRow("AutoWalk [F]", Settings.Enabled, function(val)
+	Settings.Enabled = val
+	forceRepath = true
+	if not val then
+		stopFlight()
+		isFlinging = false
+		currentWaypoints = {}
+		local char = LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if hum and root then hum:MoveTo(root.Position) end
+	end
+end)
+
+setAutoWalkState = function(val)
+	Settings.Enabled = val
+	syncAutoWalkBtn(val)
+	if not val then
+		stopFlight()
+		isFlinging = false
+		currentWaypoints = {}
+		local char = LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if hum and root then hum:MoveTo(root.Position) end
+	end
+end
+
+addToggleRow("Chat Control", Settings.ChatControlEnabled, function(val)
+	Settings.ChatControlEnabled = val
+end)
+
+addToggleRow("Chat Reply", Settings.ChatReplyEnabled, function(val)
+	Settings.ChatReplyEnabled = val
+end)
+
+addToggleRow("Can Fling Player", Settings.CanFlingPlayer, function(val)
+	Settings.CanFlingPlayer = val
+	if not val then
+		isFlinging = false
+		flingTargetPlayer = nil
+	end
+end)
+
+addCycleRow("Chat Sender", { "Anyone", "Self Only" }, 1, function(opt)
+	Settings.ChatAllowAnyone = (opt == "Anyone")
+end)
+
+addCycleRow("Chat Prefix", { "!", ";", "/" }, 1, function(opt)
+	Settings.ChatPrefix = opt
+end)
+
+addStepperRow("Fling Power", function() return Settings.FlingPower end, function(v) Settings.FlingPower = v end, 100, 200, 3000, "")
+addStepperRow("Hazard Avoid", function() return Settings.HazardAvoidRadius end, function(v) Settings.HazardAvoidRadius = v end, 4, 12, 100, "st")
+addStepperRow("Panic Dist", function() return Settings.PanicRadius end, function(v) Settings.PanicRadius = v end, 2, 8, 50, "st")
+addStepperRow("Wander Range", function() return Settings.WanderRadius end, function(v) Settings.WanderRadius = v end, 10, 25, 180, "st")
+addStepperRow("Fly Speed", function() return Settings.FlySpeed end, function(v) Settings.FlySpeed = v end, 4, 20, 120, "")
+addStepperRow("Walk Speed", function() return Settings.BaseWalkSpeed end, function(v) Settings.BaseWalkSpeed = v end, 2, 10, 36, "")
+
+addToggleRow("Auto-Jump Obstacles", Settings.AutoJumpObstacles, function(val)
+	Settings.AutoJumpObstacles = val
+end)
+
+addToggleRow("Show Hazard Zones", Settings.ShowHazardZones, function(val)
+	Settings.ShowHazardZones = val
+end)
+
+addActionRow("Fling Nearest Player", Color3.fromRGB(255, 195, 90), function()
+	triggerFling(nil)
+end)
+
+addActionRow("Reset Character (!reset)", Color3.fromRGB(255, 110, 110), function()
+	resetCharacter()
+end)
+
+trackConn(UserInputService.InputBegan:Connect(function(input, gp)
+	if not gp and input.KeyCode == Enum.KeyCode.F then
+		setAutoWalkState(not Settings.Enabled)
+		forceRepath = true
+	end
+end))
+
+env.NDSBotCleanup = function()
+	running = false
+	stopFlight()
+	isFlinging = false
+	for _, conn in ipairs(connections) do
+		if conn and conn.Connected then
+			conn:Disconnect()
+		end
+	end
+	table.clear(connections)
+	for _, box in pairs(debugBoxes) do
+		if box and box.Parent then box:Destroy() end
+	end
+	table.clear(debugBoxes)
+	if HazardFolder and HazardFolder.Parent then
+		HazardFolder:Destroy()
+	end
+	if ScreenGui and ScreenGui.Parent then
+		ScreenGui:Destroy()
+	end
+end
+
+trackConn(CloseBtn.MouseButton1Click:Connect(function()
+	env.NDSBotCleanup()
+end))
